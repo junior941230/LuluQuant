@@ -21,8 +21,14 @@ class MainWindowController(QMainWindow):
         self.ApiHandle = Backtest()  # 初始化回測物件
         self.startDate = "1994-10-01"  # 預設起始日期
         self.dateStrings = []  # 用於儲存當前數據的日期對應表
+        self.lastDataQuery = None
+        self.lastStockData = None
+        self.cachedRsDate = None
+        self.cachedRsData = None
 
         self.stockInfo = self.ApiHandle.getAllTaiwanStockInfo()  # 取得台灣股票資訊
+        self.stockIdSet = set(self.stockInfo['stock_id'].astype(str).tolist())
+        self.strategyFiles = set(findAllStrategys())
         self.ui.StockIDSerchingBar.setClearButtonEnabled(True)  # 啟用搜尋欄位清除按鈕
         searchStockAction = QAction(self.ui.StockIDSerchingBar)
         searchStockAction.setIcon(QIcon.fromTheme("edit-find"))  # 使用系統內建圖示
@@ -88,7 +94,7 @@ class MainWindowController(QMainWindow):
         ).sigMouseMoved, rateLimit=60, slot=self.mouseMoved)
 
         # 預先畫好標的歷史圖表
-        if self.ui.StockIDSerchingBar.text() in self.stockInfo['stock_id'].values:
+        if self.ui.StockIDSerchingBar.text() in self.stockIdSet:
             latestTradingDay = self.ApiHandle.getLatestTradingDate()
             self.graphCandlePlot(endDate=latestTradingDay)
 
@@ -132,14 +138,22 @@ class MainWindowController(QMainWindow):
         # 設定左右軸標題
         self.RsplotItem.getAxis("left").setLabel("RS值")
         self.RsplotItem.getAxis("right").setLabel("指數")
+        self.vb2 = pg.ViewBox()
+        self.RsplotItem.scene().addItem(self.vb2)
+        self.RsplotItem.getAxis('right').linkToView(self.vb2)
+        self.vb2.setXLink(self.RsplotItem)
+        self.RsplotItem.vb.sigResized.connect(self.updateRsViewGeometry)
 
         # 預先畫好標的歷史圖表
-        if self.ui.StockIDSerchingBar.text() in self.stockInfo['stock_id'].values:
+        if self.ui.StockIDSerchingBar.text() in self.stockIdSet:
             self.graphRsPlot()
+
+    def updateRsViewGeometry(self):
+        self.vb2.setGeometry(self.RsplotItem.vb.sceneBoundingRect())
 
     # 更新程式碼區塊搜尋欄位的自動完成列表
     def updateCodeBlockSerchingcompleter(self):
-        completer = QCompleter(findAllStrategys())
+        completer = QCompleter(sorted(self.strategyFiles))
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self.ui.StrategySerchingBar.setCompleter(completer)
@@ -153,13 +167,12 @@ class MainWindowController(QMainWindow):
 
     # 建立新策略
     def createNewStrategy(self):
-        self.updateCodeBlockSerchingcompleter()
         content = loadStrategysFile("custom")  # 載入預設範本
         self.codeBlock.setText(content)
 
     # 使用者保存策略
     def userSaveStrategy(self):
-        if self.ui.StrategySerchingBar.text() in findAllStrategys():
+        if self.ui.StrategySerchingBar.text() in self.strategyFiles:
             # 若策略存在，直接覆蓋
             saveStrategysFile(
                 self.ui.StrategySerchingBar.text(), self.codeBlock.text())
@@ -171,10 +184,13 @@ class MainWindowController(QMainWindow):
                 saveStrategysFile(userInput, self.codeBlock.text())
                 self.ui.StrategySerchingBar.setText(userInput)
 
+        self.strategyFiles = set(findAllStrategys())
+        self.updateCodeBlockSerchingcompleter()
+
     # 使用者執行策略
     def userRunStrategy(self):
         # 儲存策略
-        if self.ui.StrategySerchingBar.text() in findAllStrategys():
+        if self.ui.StrategySerchingBar.text() in self.strategyFiles:
             saveStrategysFile(
                 self.ui.StrategySerchingBar.text(), self.codeBlock.text())
             runStrategy(self.ApiHandle, self.ui.StrategySerchingBar.text())
@@ -202,8 +218,7 @@ class MainWindowController(QMainWindow):
     # 處理策略搜尋欄位的輸入
     def onStrategySerchingBarEnter(self):
         searchTerm = self.ui.StrategySerchingBar.text()
-        files = findAllStrategys()
-        if searchTerm in files:
+        if searchTerm in self.strategyFiles:
             content = loadStrategysFile(searchTerm)
             if content != None:
                 self.codeBlock.setText(content)  # 載入策略內容
@@ -212,7 +227,7 @@ class MainWindowController(QMainWindow):
     # 處理股票編號搜尋欄位的輸入
     def onStockIDSerchingBarEnter(self):
         searchTerm = self.ui.StockIDSerchingBar.text()
-        if searchTerm in self.stockInfo['stock_id'].values:
+        if searchTerm in self.stockIdSet:
             latestTradingDay = self.ApiHandle.getLatestTradingDate()
             self.graphCandlePlot(endDate=latestTradingDay)  # 繪製
             self.setting["StockId"] = searchTerm  # 保存到設定
@@ -220,9 +235,14 @@ class MainWindowController(QMainWindow):
     # 繪製相對強弱線圖
     def graphRsPlot(self):
         self.RsplotItem.clear()  # 清空舊圖表
+        self.vb2.clear()
         stockid = self.ui.StockIDSerchingBar.text()
         latestTradingDay = self.ApiHandle.getLatestTradingDate()
-        df = getRsRating()
+        today = datetime.today().strftime("%Y-%m-%d")
+        if self.cachedRsDate != today or self.cachedRsData is None:
+            self.cachedRsData = getRsRating()
+            self.cachedRsDate = today
+        df = self.cachedRsData
         # 取一年內的資料
         oneYearAgo = datetime.strptime(
             latestTradingDay, "%Y-%m-%d") - pd.DateOffset(years=1)
@@ -242,10 +262,6 @@ class MainWindowController(QMainWindow):
                 '%Y-%m-%d').tolist()
             self.RSdateAxis.dates = self.dateStrings
 
-            self.vb2 = pg.ViewBox()
-            self.RsplotItem.scene().addItem(self.vb2)
-            self.RsplotItem.getAxis('right').linkToView(self.vb2)
-            self.vb2.setXLink(self.RsplotItem)
             self.RsplotItem.plot(
                 fillterDf["rsRating"], pen=pg.mkPen("#ffd166", width=2))
             curve2 = pg.PlotCurveItem(
@@ -253,12 +269,6 @@ class MainWindowController(QMainWindow):
             self.vb2.addItem(curve2)
             self.vb2.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
             self.vb2.autoRange(padding=0.0)
-
-            def updateViews():
-                self.vb2.setGeometry(self.RsplotItem.vb.sceneBoundingRect())
-
-            self.RsplotItem.vb.sigResized.connect(updateViews)
-
 
     def graphCandlePlot(self, endDate):
         self.candlePlotItem.clear()  # 清空舊圖表
@@ -278,8 +288,12 @@ class MainWindowController(QMainWindow):
         stockid = self.ui.StockIDSerchingBar.text()
         print(f"正在載入 {stockid} 從 {self.startDate} 到 {endDate} 的資料...")
         # 取得股票數據
-        stockData = self.ApiHandle.getData(
-            stockId=stockid, startDate=self.startDate, endDate=endDate)
+        queryKey = (stockid, self.startDate, endDate)
+        if self.lastDataQuery != queryKey or self.lastStockData is None:
+            self.lastStockData = self.ApiHandle.getData(
+                stockId=stockid, startDate=self.startDate, endDate=endDate)
+            self.lastDataQuery = queryKey
+        stockData = self.lastStockData.copy()
         # 轉換價格數據週期
         stockData = TransformPrice(stockData, period)
         stockData = stockData.reset_index(drop=True)

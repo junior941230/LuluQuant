@@ -39,20 +39,29 @@ class CandlestickItem(pg.GraphicsObject):
         p = QtGui.QPainter(self.picture)
         candleWidth = 0.5
 
-        for i, row in self.datas.iterrows():
+        upPen = pg.mkPen('r')
+        upBrush = pg.mkBrush('r')
+        downPen = pg.mkPen('g')
+        downBrush = pg.mkBrush('g')
+        openSeries = self.datas['open'].to_numpy(copy=False)
+        closeSeries = self.datas['close'].to_numpy(copy=False)
+        lowSeries = self.datas['min'].to_numpy(copy=False)
+        highSeries = self.datas['max'].to_numpy(copy=False)
+
+        for i in range(len(self.datas)):
             # 紅漲綠跌邏輯：開盤價 < 收盤價則紅色（上漲），否則綠色（下跌）
-            openPrice = row['open']
-            closePrice = row['close']
-            lowPrice = row['min']
-            highPrice = row['max']
+            openPrice = openSeries[i]
+            closePrice = closeSeries[i]
+            lowPrice = lowSeries[i]
+            highPrice = highSeries[i]
             if openPrice * closePrice * lowPrice * highPrice == 0:
                 continue  # 跳過價格為零的 K 線，避免繪製異常
             if openPrice < closePrice:
-                p.setPen(pg.mkPen('r'))
-                p.setBrush(pg.mkBrush('r'))
+                p.setPen(upPen)
+                p.setBrush(upBrush)
             else:
-                p.setPen(pg.mkPen('g'))
-                p.setBrush(pg.mkBrush('g'))
+                p.setPen(downPen)
+                p.setBrush(downBrush)
 
             # 1. 繪製上下影線 (高低點)
             p.drawLine(QtCore.QPointF(i + candleWidth / 2, lowPrice),
@@ -84,6 +93,9 @@ class StrategyItem(pg.GraphicsObject):
         self.dataFrame = data.copy()
         self.dataFrame['date'] = pd.to_datetime(self.dataFrame['date'])
         self.dataFrame.set_index('date', inplace=True)
+        lookupDataFrame = self.dataFrame[['max', 'min']].copy()
+        lookupDataFrame.index = lookupDataFrame.index.strftime('%Y-%m-%d')
+        self.priceLookup = lookupDataFrame.to_dict(orient='index')
 
         self.tradingHistory = tradingHistory
         self.picture = QtGui.QPicture()
@@ -93,6 +105,10 @@ class StrategyItem(pg.GraphicsObject):
         """繪製所有進場和出場訊號標示"""
         p = QtGui.QPainter(self.picture)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        inPen = pg.mkPen("#f59542")
+        inBrush = pg.mkBrush("#f59542")
+        outPen = pg.mkPen("#42f5e3")
+        outBrush = pg.mkBrush("#42f5e3")
 
         for trade in self.tradingHistory:
             # 取得日期字串
@@ -103,14 +119,12 @@ class StrategyItem(pg.GraphicsObject):
             signalWidth = 1.5  # 稍微放寬寬度，視覺較清楚
             signalHeight = price / 200  # 根據股價位階調整
             padding = price / 200      # 與 K 線的間距
-            print(f"繪製交易訊號 - 進場: {dayIn}, 出場: {dayOut}, 價格: {price}")
             # 進場訊號繪製
-            # 檢查日期是否存在於資料中，避免 KeyError
-            if dayIn in self.dataFrame.index:
-                targetIn = self.dataFrame.loc[dayIn]
+            targetIn = self.priceLookup.get(dayIn)
+            if targetIn is not None:
                 # 進場標示：倒三角形（指向最高價上方）
-                p.setPen(pg.mkPen("#f59542"))
-                p.setBrush(pg.mkBrush("#f59542"))
+                p.setPen(inPen)
+                p.setBrush(inBrush)
                 topY = targetIn["max"] + padding + signalHeight
                 baropen = trade.baropen
                 p1 = QtCore.QPointF(baropen - signalWidth, topY)
@@ -120,11 +134,11 @@ class StrategyItem(pg.GraphicsObject):
                 p.drawPolygon((p1, p2, p3))
 
             # 出場訊號繪製
-            if dayOut in self.dataFrame.index:
-                targetOut = self.dataFrame.loc[dayOut]
+            targetOut = self.priceLookup.get(dayOut)
+            if targetOut is not None:
                 # 出場標示：正三角形（指向最低價下方）
-                p.setPen(pg.mkPen("#42f5e3"))
-                p.setBrush(pg.mkBrush("#42f5e3"))
+                p.setPen(outPen)
+                p.setBrush(outBrush)
                 bottomY = targetOut["min"] - padding - signalHeight
                 barclose = trade.barclose
                 p1 = QtCore.QPointF(barclose - signalWidth, bottomY)

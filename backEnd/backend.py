@@ -10,6 +10,11 @@ import importlib
 import sys
 import requests
 import io
+from pathlib import Path
+
+
+CACHE_DIR = Path("cache")
+STRATEGY_DIR = Path("strategy")
 
 
 def saveSettingFile(content):
@@ -30,25 +35,27 @@ def loadSettingFile():
 
 def findAllStrategys():
     """列出 strategy 資料夾下所有的 Python 檔案"""
-    files = os.listdir("strategy")
-    for file in files:
-        if not file.endswith(".py"):
-            files.remove(file)
-    return files
+    if not STRATEGY_DIR.exists():
+        return []
+    return [
+        entry.name
+        for entry in STRATEGY_DIR.iterdir()
+        if entry.is_file() and entry.suffix == ".py"
+    ]
 
 
 def loadStrategysFile(filePath):
     """讀取指定的策略檔案內容"""
-    filePath = "strategy/" + filePath
-    with open(filePath, "r", encoding="utf-8") as f:
+    targetPath = STRATEGY_DIR / filePath
+    with open(targetPath, "r", encoding="utf-8") as f:
         fileContent = f.read()
     return fileContent
 
 
 def saveStrategysFile(filePath, content):
     """將策略內容寫入指定的檔案"""
-    filePath = "strategy/" + filePath
-    with open(filePath, "w+", encoding="utf-8") as f:
+    targetPath = STRATEGY_DIR / filePath
+    with open(targetPath, "w+", encoding="utf-8") as f:
         f.write(content)
 
 
@@ -169,22 +176,21 @@ def TransformPrice(df, period):
 
 def getRsRating():
     print(f"正在取得RS 評級資料...")
-    if not os.path.exists("cache"):
-        os.makedirs("cache")
+    CACHE_DIR.mkdir(exist_ok=True)
     date = datetime.datetime.today().strftime("%Y-%m-%d")
-    fileName = f"{date}_RSRating.pkl"
-    files = os.listdir("cache")
-    if fileName in files:
+    filePath = CACHE_DIR / f"{date}_RSRating.pkl"
+    if filePath.exists():
         print("當日以查詢")
-        df = pd.read_pickle("cache/" + fileName)
+        df = pd.read_pickle(filePath)
         df['date'] = pd.to_datetime(df['date'], errors='coerce')
         return df
-    else:
-        response = requests.get(f"http://api.9tsai.xyz/rsRating")
-        df = pd.read_pickle(io.BytesIO(response.content))
-        pd.to_pickle(df, f"cache/{fileName}")
-        df['date'] = pd.to_datetime(df['date'], errors='coerce')
-        return df
+
+    response = requests.get("http://api.9tsai.xyz/rsRating", timeout=15)
+    response.raise_for_status()
+    df = pd.read_pickle(io.BytesIO(response.content))
+    pd.to_pickle(df, filePath)
+    df['date'] = pd.to_datetime(df['date'], errors='coerce')
+    return df
 
 
 class FinMindApi:
@@ -206,6 +212,8 @@ class FinMindApi:
         print("FinMind API 初始化完成")
         print(f"目前 API 使用量: {self.api.api_usage}/{self.api.api_usage_limit}")
         self.latestTradingDay = None
+        self.cacheDir = CACHE_DIR
+        self.cacheDir.mkdir(exist_ok=True)
 
     def apiUsageCheck(self):
         """檢查 API 使用量，若超過 90% 則發出警告"""
@@ -217,8 +225,6 @@ class FinMindApi:
         取得股票資料，優先從快取中查詢
         若無快取則從 API 取得並儲存到本地快取
         """
-        if not os.path.exists("cache"):
-            os.makedirs("cache")
         cachedData = self.findCacheData(stockId, startDate, endDate)
         if cachedData is not None:
             return cachedData
@@ -227,7 +233,7 @@ class FinMindApi:
             start_date=startDate,
             end_date=endDate
         )
-        rawDf.to_pickle(f"cache/{stockId}_{startDate}_{endDate}.pkl")
+        rawDf.to_pickle(self.cacheDir / f"{stockId}_{startDate}_{endDate}.pkl")
         return rawDf
 
     def findCacheData(self, stockId, startDate, endDate):
@@ -235,42 +241,45 @@ class FinMindApi:
         在快取資料夾中搜尋符合條件的資料
         快取資料的日期範圍必須涵蓋使用者要求的日期範圍
         """
-        files = os.listdir("cache")
-        for file in files:
-            endDateInFile = file.split("_")[-1].split(".")[0]
-            startDateInFile = file.split("_")[1]
-            if f"{stockId}" in file:
-                # 檔案的日期範圍包含了使用者要求的日期範圍，才算找到快取資料
-                if endDate >= endDateInFile and startDateInFile <= startDate:
-                    cachedData = pd.read_pickle(f"cache/{file}")
-                    print("找到快取資料，直接使用")
-                    # 轉換 date 欄位為 datetime 格式，才能使用 between 方法過濾日期範圍
-                    cachedData['date'] = pd.to_datetime(cachedData['date'])
-                    filteredDf = cachedData[cachedData['date'].between(
-                        startDate, endDate)]
-                    return filteredDf
-                else:
-                    print(f"快取資料日期範圍不符,清除快取資料: {file}")
-                    os.remove(f"cache/{file}")
+        requestStart = pd.to_datetime(startDate)
+        requestEnd = pd.to_datetime(endDate)
+
+        for cachePath in self.cacheDir.glob(f"{stockId}_*_*.pkl"):
+            parts = cachePath.stem.split("_")
+            if len(parts) < 3:
+                continue
+
+            cacheStart = pd.to_datetime(parts[1], errors='coerce')
+            cacheEnd = pd.to_datetime(parts[2], errors='coerce')
+            if pd.isna(cacheStart) or pd.isna(cacheEnd):
+                continue
+
+            # 檔案的日期範圍包含了使用者要求的日期範圍，才算找到快取資料
+            if cacheStart <= requestStart and requestEnd <= cacheEnd:
+                cachedData = pd.read_pickle(cachePath)
+                print("找到快取資料，直接使用")
+                # 轉換 date 欄位為 datetime 格式，才能使用 between 方法過濾日期範圍
+                cachedData['date'] = pd.to_datetime(
+                    cachedData['date'], errors='coerce')
+                filteredDf = cachedData[cachedData['date'].between(
+                    requestStart, requestEnd)]
+                return filteredDf
 
         print("沒有找到快取資料，將從 API 取得")
         return None
 
     def getAllTaiwanStockInfo(self):
         """取得所有台灣股票資訊，每日快取一次"""
-        if not os.path.exists("cache"):
-            os.makedirs("cache")
-        files = os.listdir("cache")
         date = datetime.datetime.today().strftime("%Y-%m-%d")
-        fileName = f"{date}_TaiwanInfo.pkl"
-        if fileName in files:
+        filePath = self.cacheDir / f"{date}_TaiwanInfo.pkl"
+        if filePath.exists():
             print("當日以查詢")
-            df = pd.read_pickle("cache/" + fileName)
+            df = pd.read_pickle(filePath)
             return df
-        else:
-            df = self.api.taiwan_stock_info()
-            df.to_pickle("cache/" + fileName)
-            return df
+
+        df = self.api.taiwan_stock_info()
+        df.to_pickle(filePath)
+        return df
 
     def getLatestTradingDate(self):
         """取得最新的交易日期"""
